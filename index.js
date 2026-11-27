@@ -128,7 +128,7 @@ export function apply(ctx, config) {
     cloudFast: true,
     cloudThink: false,
     biliCookie: '',
-    corrections: '本鲸=本亲|本金|本京|本惊|本君|本宫',
+    corrections: '本鲸=本亲|本金|本京|本惊|本君|本宫|本尊|本钟|本忠|本终',
     quotaEnabled: false,
     quotaDailyCalls: 20,
     quotaDailySeconds: 300,
@@ -351,9 +351,14 @@ export function apply(ctx, config) {
     }
 
     if (route === 'cloud') {
-      const spend = quota.check(dur)
+      // 按「实际会送出去多少秒」查额度：理解只送一段 45 秒，不该按整条 15 分钟视频算。
+      const sendSec = need === 'understand' ? Math.min(dur, CLOUD_CHUNK_SEC) : Math.min(dur, CLOUD_CHUNK_SEC * CLOUD_MAX_CHUNKS)
+      const spend = quota.check(sendSec)
       if (!spend.ok) {
-        if (spend.onExceed === 'reject') throw new Error(`${spend.reason}；额度策略是直接拒绝`)
+        // 「只用云端」时没有本地可退：这里必须直接报错，否则会去下载本地模型（用户明确选了不要本地）。
+        if (spend.onExceed === 'reject' || mode === 'cloud') {
+          throw new Error(`${spend.reason}${mode === 'cloud' ? '；当前是「只用云端」，没有本地可退，等明天额度重置或去设置里调高' : '；额度策略是直接拒绝'}`)
+        }
         log(`云端额度用尽，改走本地：${spend.reason}`)
         route = 'local'
       }
@@ -378,7 +383,7 @@ export function apply(ctx, config) {
       log(`[debug] rescue? cloud=${cloud} onUnderstand=${cfg.cloudOnUnderstand} mode=${mode} len=${String(out.text ?? '').length} minChars=${minChars} quota=${JSON.stringify(quota.check(dur))}`)
     }
     if (cloud && cfg.cloudOnUnderstand !== false && mode !== 'local' && String(out.text ?? '').length < Math.max(1, minChars)) {
-      const spend = quota.check(dur)
+      const spend = quota.check(Math.min(dur, CLOUD_CHUNK_SEC * CLOUD_MAX_CHUNKS))
       if (spend.ok) {
         try {
           const cloudOut = await runCloudAudio(samples, { need: 'text' })
