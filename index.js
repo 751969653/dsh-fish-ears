@@ -128,7 +128,7 @@ export function apply(ctx, config) {
     cloudFast: true,
     cloudThink: false,
     biliCookie: '',
-    corrections: '本鲸=本亲|本金|本京|本惊|本君',
+    corrections: '本鲸=本亲|本金|本京|本惊|本君|本宫',
     quotaEnabled: false,
     quotaDailyCalls: 20,
     quotaDailySeconds: 300,
@@ -286,18 +286,22 @@ export function apply(ctx, config) {
   async function runCloudAudio(samples, { need = 'text', prompt } = {}) {
     const total = samples.length / 16000
     if (total <= CLOUD_CHUNK_SEC) {
-      return runCloud(encodeWav16k(samples), { need, prompt, dur: total })
+      const out = await runCloud(encodeWav16k(samples), { need, prompt, dur: total })
+      return { ...out, requests: 1 }
     }
     const windows = []
     if (need === 'understand') {
-      windows.push([0, CLOUD_CHUNK_SEC])
-      if (total > CLOUD_CHUNK_SEC * 2) {
-        const start = Math.floor((total - CLOUD_CHUNK_SEC) / 2)
-        windows.push([start, start + CLOUD_CHUNK_SEC])
-      }
+      // 理解类只送一段。以前送「开头 + 中间」两段，模型看不到上一段说了什么，
+      // 会把同一首歌的情况说两遍；整段送又贵又超上下文。取中段 45 秒最稳。
+      const len = Math.min(CLOUD_CHUNK_SEC, total)
+      const start = total > len ? Math.floor((total - len) * 0.45) : 0
+      windows.push([start, start + len])
     } else {
       for (let t = 0; t < total && windows.length < CLOUD_MAX_CHUNKS; t += CLOUD_CHUNK_SEC) {
         windows.push([t, Math.min(t + CLOUD_CHUNK_SEC, total)])
+      }
+      if (total > CLOUD_MAX_CHUNKS * CLOUD_CHUNK_SEC) {
+        log(`音频 ${Math.round(total)}s 超过云端一次能送的上限，只转写前 ${CLOUD_MAX_CHUNKS * CLOUD_CHUNK_SEC}s`)
       }
     }
     const parts = []
@@ -315,6 +319,7 @@ export function apply(ctx, config) {
       engine,
       usage,
       chunks: windows.length,
+      requests: windows.length,
       understanding: need === 'understand',
     }
   }
@@ -354,12 +359,10 @@ export function apply(ctx, config) {
       }
     }
 
-    const wav = encodeWav16k(samples)
-
     if (route === 'cloud') {
       try {
         const out = await runCloudAudio(samples, { need, prompt })
-        await quota.spend(dur, out.usage)
+        await quota.spend(out.dur ?? dur, out.usage, out.requests || 1)
         return { ...out, dur, ms: Date.now() - started, route: 'cloud' }
       } catch (error) {
         if (cfg.cloudFallbackLocal === false) throw error
@@ -380,7 +383,7 @@ export function apply(ctx, config) {
         try {
           const cloudOut = await runCloudAudio(samples, { need: 'text' })
           if (String(cloudOut.text ?? '').trim()) {
-            await quota.spend(dur, cloudOut.usage)
+            await quota.spend(cloudOut.dur ?? dur, cloudOut.usage, cloudOut.requests || 1)
             return { ...cloudOut, dur, ms: Date.now() - started, route: 'cloud', localText: out.text }
           }
         } catch (error) {
@@ -390,6 +393,10 @@ export function apply(ctx, config) {
     }
     return { ...out, dur, ms: Date.now() - started, route: 'local' }
   }
+
+  // 一条视频最多听 15 分钟：整段解码 2 小时的直播回放会吃掉几百 MB 内存（30 分钟处还有
+  // MAX_SAMPLES 硬护栏会直接抛错），debrief 只为了评论一条视频，前 15 分钟足够。
+  const MAX_AUDIO_SEC = 900
 
   /** Accept a local file, a Bilibili video, or a direct audio URL. */
   async function transcribeSource(source, opts = {}) {
@@ -412,7 +419,10 @@ export function apply(ctx, config) {
       if (!fs.existsSync(file)) throw new Error(`找不到音频文件：${file}`)
     }
     try {
-      const { samples } = await loadSamples(file, { ffmpegPath: expandHome(cfg.ffmpegPath) })
+      if (video && Number(video.duration) > MAX_AUDIO_SEC) {
+        log(`视频 ${Number(video.duration)}s，超过上限，只听完前 ${MAX_AUDIO_SEC}s（${video.bvid ?? src}）`)
+      }
+      const { samples } = await loadSamples(file, { ffmpegPath: expandHome(cfg.ffmpegPath), maxSeconds: MAX_AUDIO_SEC })
       const result = await transcribeSamples(samples, opts)
       return { ...result, source: src, video }
     } finally {
@@ -599,6 +609,11 @@ export function apply(ctx, config) {
           if (!Number.isFinite(num)) throw new Error(`${key} 需要是数字`)
           next[key] = Math.round(num)
         } else next[key] = typeof raw === 'string' ? raw.trim() : String(raw ?? '')
+        // 掩码（ark-1****abc）绝不是真 key：原样回写会把 key 写坏，直接忽略。
+        if (SECRET_KEYS.has(key) && String(next[key] ?? '').includes('****')) {
+          delete next[key]
+          continue
+        }
         changed.push(key)
       }
       if (!TIERS[next.tier]) next.tier = cfg.tier
