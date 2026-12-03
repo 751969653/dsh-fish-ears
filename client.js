@@ -118,9 +118,92 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // 环境诊断：缺什么就直说，并告诉用户「让 DSH 去装」——插件自己绝不安装外部程序。
+    const STATUS_COLOR = { ok: '#2f9e44', warn: '#e8a33d', fail: '#e5484d', skip: 'inherit' }
+    const STATUS_MARK = { ok: '✓', warn: '!', fail: '×', skip: '–' }
+    const btnStyle = {
+      padding: '4px 10px',
+      borderRadius: 8,
+      border: `1px solid ${line}`,
+      background: 'transparent',
+      color: 'inherit',
+      cursor: 'pointer',
+      fontSize: 12,
+    }
+
+    function DiagnoseBox({ diag, busy, onRecheck }) {
+      const [showAll, setShowAll] = React.useState(false)
+      const checks = diag?.checks || []
+      const bad = checks.filter((c) => c.status === 'fail' || c.status === 'warn')
+      const rest = checks.filter((c) => c.status !== 'fail' && c.status !== 'warn')
+
+      const rowOf = (c) =>
+        h(
+          'div',
+          { key: c.id, style: { padding: '6px 0', borderTop: `1px solid ${line}` } },
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' } },
+            h('span', { style: { color: STATUS_COLOR[c.status] || 'inherit', fontWeight: 600, minWidth: 10 } }, STATUS_MARK[c.status] || '·'),
+            h('span', { style: { fontSize: 13 } }, c.label),
+            h('span', { style: { ...hint, marginTop: 0, flex: 1 } }, c.detail),
+          ),
+          c.hint ? h('div', { style: { ...hint, paddingLeft: 20 } }, c.hint) : null,
+          c.reference
+            ? h('div', { style: { ...hint, paddingLeft: 20, opacity: 0.45 } }, `参考命令（插件不会替你执行）：${c.reference}`)
+            : null,
+        )
+
+      const summary = !diag
+        ? busy
+          ? '正在检查…'
+          : '还没检查'
+        : diag.ok
+          ? diag.warnings
+            ? `能正常用，有 ${diag.warnings} 处要注意`
+            : '全都齐了，能正常用'
+          : `有 ${diag.problems} 处会直接挡住使用`
+
+      return h(
+        'div',
+        { style: { ...box, ...(diag && !diag.ok ? { borderColor: STATUS_COLOR.fail } : null) } },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 } },
+          h('p', { style: { ...sectionTitle, margin: 0 } }, '环境诊断'),
+          h('button', { type: 'button', onClick: onRecheck, disabled: busy, style: { ...btnStyle, ...dim(busy) } }, busy ? '检查中…' : '重新检查'),
+        ),
+        h('div', { style: { fontSize: 12, opacity: 0.75, margin: '6px 0 4px' } }, summary),
+        bad.map(rowOf),
+        diag && !bad.length ? h('div', { style: { ...hint, paddingTop: 4 } }, '没有发现缺的东西。') : null,
+        rest.length
+          ? h(
+              'button',
+              { type: 'button', onClick: () => setShowAll(!showAll), style: { ...btnStyle, marginTop: 8 } },
+              showAll ? '收起其它检查' : `看其它 ${rest.length} 项检查`,
+            )
+          : null,
+        showAll ? rest.map(rowOf) : null,
+      )
+    }
+
     function Panel() {
       const [state, setState] = React.useState({ cfg: null, status: null, models: null, note: '', busy: '' })
       const [error, setError] = React.useState('')
+      const [diag, setDiag] = React.useState(null)
+      const [diagBusy, setDiagBusy] = React.useState(false)
+
+      const loadDiag = async (force) => {
+        setDiagBusy(true)
+        try {
+          setDiag(await jget(`/diagnose${force ? '?force=1' : ''}`))
+        } catch (e) {
+          // 诊断失败不该把整页打成错误态：显示在诊断块里就够了
+          setDiag({ ok: false, problems: 1, warnings: 0, checks: [{ id: 'diag', label: '诊断没跑起来', status: 'fail', detail: String(e.message || e) }] })
+        } finally {
+          setDiagBusy(false)
+        }
+      }
 
       const load = async () => {
         try {
@@ -140,6 +223,7 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         load()
+        loadDiag(false)
       }, [])
 
       const flash = (note) => {
@@ -201,6 +285,7 @@ window.__ModuleLoader__.load({
         ),
         error ? h('div', { style: { ...box, borderColor: '#e5484d', color: '#e5484d' } }, error) : null,
         state.note ? h('div', { style: { fontSize: 12, opacity: 0.75, marginBottom: 10 } }, state.note) : null,
+        h(DiagnoseBox, { diag, busy: diagBusy, onRecheck: () => loadDiag(true) }),
 
         h(
           'div',

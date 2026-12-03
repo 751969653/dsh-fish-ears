@@ -13,7 +13,8 @@ import z from '@deepseek-ai/schemastery'
 import { LocalEngine } from './lib/local.js'
 import { defaultModelRoot, ensureModel, hasModel, modelSize, TIERS } from './lib/models.js'
 import { cloudConfigured, cloudTranscribe, cloudUnderstand, TRANSCRIBE_PROMPT } from './lib/cloud.js'
-import { decodeWav, encodeWav16k, loadSamples, resample, resolveFfmpeg } from './lib/audio.js'
+import { decodeWav, encodeWav16k, loadSamples, probeFfmpeg, resample, resolveFfmpeg } from './lib/audio.js'
+import { runDiagnostics, summarizeDiagnostics } from './lib/diagnose.js'
 import { downloadAudio, looksLikeBili, resolveCookie } from './lib/bili.js'
 import { Quota } from './lib/quota.js'
 import { applyCorrections, parseCorrections } from './lib/postprocess.js'
@@ -229,6 +230,26 @@ export function apply(ctx, config) {
       server: { enabled: cfg.serverEnabled !== false, port: cfg.serverPort },
       modelRoot,
     }
+  }
+
+  // 诊断本身很轻，但 ffmpeg 探活要 spawn 一次子进程、端口检查要一次 HTTP 往返，
+  // 所以缓存十几秒：同一个页面反复刷新不该反复起进程。改配置或装完东西后可以 force。
+  let diagCache = null
+  const DIAG_TTL = 15000
+
+  async function diagnose(force = false) {
+    if (!force && diagCache && Date.now() - diagCache.at < DIAG_TTL) return diagCache.value
+    const ffmpegProbe = await probeFfmpeg(expandHome(cfg.ffmpegPath))
+    const value = await runDiagnostics({
+      cfg,
+      modelRoot,
+      ffmpegProbe,
+      hasModel,
+      tiers: TIERS,
+      cloudConfigured,
+    })
+    diagCache = { at: Date.now(), value }
+    return value
   }
 
   function cloudReady() {
@@ -516,6 +537,27 @@ export function apply(ctx, config) {
     'fish-ears: model tool',
   )
 
+  ctx.effect(
+    () =>
+      ctx.tools.register({
+        name: 'ears_diagnose',
+        description:
+          '检查小耳朵在这台机器上还缺什么：ffmpeg 能不能跑、本地模型装没装、云端配没配、引擎依赖、模型目录可写、本机端口。' +
+          '只报告不安装——如果缺 ffmpeg，就照返回的 hint 让用户在 DSH 里装好（用户自己说「帮我装一下 ffmpeg」），装完再检查一次。',
+        parameters: {
+          type: 'object',
+          properties: { force: { type: 'boolean', description: '忽略缓存重新检查（默认复用 15 秒内的结果）' } },
+          additionalProperties: false,
+        },
+        output: stringOutput,
+        execute: async (args) => {
+          const diag = await diagnose(args.force === true)
+          return JSON.stringify({ ...diag, summary: summarizeDiagnostics(diag) })
+        },
+      }),
+    'fish-ears: diagnose tool',
+  )
+
   // ---- 设置页接口：/api/fish-ears/* ----
   const WRITABLE = {
     mode: 'string',
@@ -595,6 +637,10 @@ export function apply(ctx, config) {
     const url = new URL(req.url, 'http://127.0.0.1')
     const route = url.pathname.replace(/^\/api\/fish-ears/, '').replace(/\/+$/, '') || '/'
 
+    if (req.method === 'GET' && route === '/diagnose') {
+      const diag = await diagnose(url.searchParams.get('force') === '1')
+      return sendJson(res, 200, { ...diag, summary: summarizeDiagnostics(diag) })
+    }
     if (req.method === 'GET' && route === '/status') {
       return sendJson(res, 200, { ok: true, ...status(), config: maskCfg() })
     }
@@ -628,6 +674,8 @@ export function apply(ctx, config) {
       next.serverPort = Math.min(65535, Math.max(1024, port))
       applyConfig(next)
       const writeError = saveCfgFile()
+      diagCache = null
+      // 改了 ffmpeg 路径/模型目录/云端配置，之前那份诊断就已经过期了。
       const restartRequired = ['serverEnabled', 'serverPort'].some((key) => changed.includes(key))
         ? ['改了本机服务端口或开关，重启 DSH 之后才会生效']
         : []
@@ -655,6 +703,7 @@ export function apply(ctx, config) {
       const tier = body.tier || cfg.tier
       if (!TIERS[tier]) throw new Error(`未知档位：${tier}`)
       const resolved = await ensureModel({ root: modelRoot, tierId: tier, allowDownload: true, log })
+      diagCache = null
       return sendJson(res, 200, {
         ok: resolved.ok,
         tier,
@@ -712,6 +761,10 @@ export function apply(ctx, config) {
         log,
         handlers: {
           status,
+          diagnose: async () => {
+            const diag = await diagnose(false)
+            return { ...diag, summary: summarizeDiagnostics(diag) }
+          },
           transcribeSource,
           transcribeWav: async (wavBuf, { need = 'text', prompt } = {}) => {
             const wav = decodeWav(wavBuf)
