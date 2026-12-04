@@ -1,6 +1,6 @@
 {
   "name": "dsh-fish-ears",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "type": "module",
   "description": "耳朵：本地优先的语音转写——内置 ASR 引擎、可选云端转写兜底、给桥接用的 HTTP 接口，还能直接听 B 站视频的音轨。",
   "license": "MIT",

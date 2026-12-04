@@ -284,6 +284,14 @@ export function apply(ctx, config) {
   // 所以云端一律按 CLOUD_CHUNK_SEC 切段送；转写全拼，理解只取「开头 + 中间」两段（整首听完又贵又超限）。
   const CLOUD_CHUNK_SEC = 45
   const CLOUD_MAX_CHUNKS = 6
+/**
+ * 实际发出去的音频秒数：理解类只送一段（45 秒），纯转写最多六段（45×6 秒）。
+ * 配额要按这个记账，否则一条 15 分钟的 B站视频会被按整段时长记满 900 秒。
+ */
+function sentSeconds(dur, requests) {
+  const n = Math.max(1, Math.round(Number(requests) || 1))
+  return Math.min(Number(dur) || 0, n * CLOUD_CHUNK_SEC)
+}
 
   function sliceSamples(samples, fromSec, toSec) {
     const a = Math.max(0, Math.floor(fromSec * 16000))
@@ -388,7 +396,7 @@ export function apply(ctx, config) {
     if (route === 'cloud') {
       try {
         const out = await runCloudAudio(samples, { need, prompt })
-        await quota.spend(out.dur ?? dur, out.usage, out.requests || 1)
+        await quota.spend(sentSeconds(dur, out.requests || 1), out.usage, out.requests || 1)
         return { ...out, dur, ms: Date.now() - started, route: 'cloud' }
       } catch (error) {
         if (cfg.cloudFallbackLocal === false) throw error
@@ -409,7 +417,7 @@ export function apply(ctx, config) {
         try {
           const cloudOut = await runCloudAudio(samples, { need: 'text' })
           if (String(cloudOut.text ?? '').trim()) {
-            await quota.spend(cloudOut.dur ?? dur, cloudOut.usage, cloudOut.requests || 1)
+            await quota.spend(sentSeconds(dur, cloudOut.requests || 1), cloudOut.usage, cloudOut.requests || 1)
             return { ...cloudOut, dur, ms: Date.now() - started, route: 'cloud', localText: out.text }
           }
         } catch (error) {
